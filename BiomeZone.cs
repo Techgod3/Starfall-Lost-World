@@ -1,104 +1,104 @@
-using System.Collections;
-using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Events;
 
-/// <summary>
-/// ARIA — Ship AI companion. Assists solo players with advice,
-/// and temporarily takes over disconnected multiplayer characters.
-/// </summary>
-public class ARIACompanion : MonoBehaviour
+namespace Starfall.World
 {
-    public static ARIACompanion Instance { get; private set; }
-
-    [Header("Voice / Dialogue")]
-    public AudioSource voiceSource;
-    public AudioClip[] hintClips;
-    public float hintInterval = 90f; // seconds between unprompted hints
-
-    [Header("AI Takeover")]
-    public GameObject aiPlayerPrefab; // simple NavMesh follower for disconnected slots
-
-    Dictionary<ulong, GameObject> _aiProxies = new();
-    float _hintTimer;
-    int _crewSize = 1;
-
-    void Awake()
+    public enum BiomeType
     {
-        if (Instance != null) { Destroy(gameObject); return; }
-        Instance = this;
+        GlowJungle,
+        CrystalDesert,
+        FrozenMoonlands,
+        AcidSwamps,
+        TheCore,
+        Safe
     }
 
-    void Update()
+    public class BiomeZone : MonoBehaviour
     {
-        _hintTimer += Time.deltaTime;
-        if (_hintTimer >= hintInterval)
+        [Header("Biome Identity")]
+        public BiomeType biomeType;
+        public string biomeName;
+
+        [Header("Hazards")]
+        public bool drainsOxygen = false;
+        public float oxygenDrainRate = 5f;
+
+        public bool appliesRadiation = false;
+        public float radiationDamagePerSecond = 2f;
+
+        public bool applyAcidDamage = false;
+        public float acidDamagePerSecond = 3f;
+
+        public bool applyFrostDamage = false;
+        public float frostDamagePerSecond = 1.5f;
+
+        [Header("Ambient Audio")]
+        public AudioClip biomeMusic;
+        public AudioClip biomeAmbience;
+
+        [Header("Visual Effects")]
+        public ParticleSystem enterParticles;
+        public ParticleSystem ambientParticles;
+        public Color fogColor = Color.cyan;
+        public float fogDensity = 0.02f;
+
+        [Header("Events")]
+        public UnityEvent<BiomeType> OnPlayerEnter;
+        public UnityEvent<BiomeType> OnPlayerExit;
+
+        void OnTriggerEnter(Collider other)
         {
-            _hintTimer = 0f;
-            GiveContextualHint();
+            if (!other.CompareTag("Player")) return;
+
+            var pc = other.GetComponent<Player.PlayerController>();
+            if (pc == null) return;
+
+            OnPlayerEnter?.Invoke(biomeType);
+            enterParticles?.Play();
+
+            // Notify audio manager
+            AmbientAudioManager.Instance?.CrossfadeToBiome(this);
+
+            // Apply fog
+            RenderSettings.fogColor = fogColor;
+            RenderSettings.fogDensity = fogDensity;
+            RenderSettings.fog = true;
+
+            // Notify UI
+            UI.UIManager.Instance?.ShowBiomeName(biomeName);
         }
-    }
 
-    // ── Hints ──────────────────────────────────────────────────────────────
-    void GiveContextualHint()
-    {
-        int stage = ShipManager.Instance != null ? ShipManager.Instance.CurrentStage.Value : 0;
-        string hint = stage switch
+        void OnTriggerStay(Collider other)
         {
-            0 => "ARIA: Scan the debris field — your power core component may have survived the crash.",
-            1 => "ARIA: I'm detecting crystal formations to the north. Those alloys could patch the hull.",
-            2 => "ARIA: The Vael ruins have navigation data I need. Approach them without weapons.",
-            3 => "ARIA: Fuel synthesis requires Abyssal core material. I'm... detecting something large down there.",
-            4 => "ARIA: Pre-launch checks are nominal. Make your choice — and make it count.",
-            _ => "ARIA: All systems ready. Whenever you are."
-        };
+            if (!other.CompareTag("Player")) return;
+            var pc = other.GetComponent<Player.PlayerController>();
+            if (pc == null || !pc.IsServer) return;
 
-        UIManager.Instance?.ShowARIAMessage(hint);
-        if (voiceSource && hintClips.Length > 0)
-            voiceSource.PlayOneShot(hintClips[Random.Range(0, hintClips.Length)]);
-    }
-
-    public void Speak(string message)
-    {
-        UIManager.Instance?.ShowARIAMessage(message);
-    }
-
-    // ── Crew size tracking ─────────────────────────────────────────────────
-    public void OnCrewSizeChanged(int newSize)
-    {
-        _crewSize = newSize;
-        if (newSize == 1)
-            Speak("ARIA: I'll monitor your vitals closely. You're flying solo.");
-        else
-            Speak($"ARIA: Crew count: {newSize}. Welcome aboard.");
-    }
-
-    // ── Disconnected player AI takeover ───────────────────────────────────
-    public void TakeControlOf(ulong clientId)
-    {
-        // Find the player's last known position and spawn a simple AI follower
-        Speak($"ARIA: Crew member offline. I'll maintain their post.");
-
-        // In a full implementation, track player transform before disconnect
-        // and spawn aiPlayerPrefab at that position
-        StartCoroutine(SpawnAIProxy(clientId, Vector3.zero));
-    }
-
-    IEnumerator SpawnAIProxy(ulong clientId, Vector3 position)
-    {
-        yield return new WaitForSeconds(1f);
-        if (aiPlayerPrefab != null)
-        {
-            var proxy = Instantiate(aiPlayerPrefab, position, Quaternion.identity);
-            _aiProxies[clientId] = proxy;
+            if (drainsOxygen) pc.DrainOxygen(oxygenDrainRate);
+            if (appliesRadiation) pc.TakeDamage(radiationDamagePerSecond * Time.deltaTime);
+            if (applyAcidDamage) pc.TakeDamage(acidDamagePerSecond * Time.deltaTime);
+            if (applyFrostDamage) pc.TakeDamage(frostDamagePerSecond * Time.deltaTime);
         }
-    }
 
-    public void RemoveAIProxy(ulong clientId)
-    {
-        if (_aiProxies.TryGetValue(clientId, out var proxy))
+        void OnTriggerExit(Collider other)
         {
-            Destroy(proxy);
-            _aiProxies.Remove(clientId);
+            if (!other.CompareTag("Player")) return;
+            OnPlayerExit?.Invoke(biomeType);
+        }
+
+        // ─── Static descriptions ──────────────────────────────────
+        public string GetHazardDescription()
+        {
+            return biomeType switch
+            {
+                BiomeType.GlowJungle      => "Dangerous spores. Flying predators. Neon visibility.",
+                BiomeType.CrystalDesert   => "Sand worms. Extreme heat. Hidden ruins below.",
+                BiomeType.FrozenMoonlands => "Blizzards. Frost damage. Rare crystalline materials.",
+                BiomeType.AcidSwamps      => "Toxic water. Mutated creatures. Corrosive atmosphere.",
+                BiomeType.TheCore         => "Alien hive. Radiation. Final boss territory.",
+                BiomeType.Safe            => "Crash site. Relatively safe.",
+                _                         => "Unknown biome."
+            };
         }
     }
 }

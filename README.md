@@ -1,87 +1,119 @@
-# STRANDED — Unity 6 Starter Scripts
-## Setup Instructions
+# STARFALL: LOST WORLD — Unity Scripts
 
-### Required Unity Packages (install via Package Manager)
-- **Netcode for GameObjects** — com.unity.netcode.gameobjects
-- **Unity Gaming Services** — com.unity.services.core
-- **Cinemachine** — com.unity.cinemachine
-- **TextMeshPro** — com.unity.textmeshpro
-- **AI Navigation (NavMesh)** — com.unity.ai.navigation
-
-### Render Pipeline
-Use **Universal Render Pipeline (URP)**. Create a URP Asset and assign it in Project Settings → Graphics.
+Complete Unity 6 script package for the STARFALL: LOST WORLD survival co-op game.
 
 ---
 
-## Script Overview
+## Required Unity Packages
 
-### Player/
-| Script | Purpose |
-|--------|---------|
-| `PlayerController.cs` | Movement, camera, survival stat drain, damage, death, respawn |
-| `ScientistClass.cs` | ScriptableObject — defines per-class bonuses (Pilot, Biologist, Engineer, Combat) |
-| `BiomeZone.cs` | Trigger zone — applies radiation, oxygen drain, ambient audio per biome |
+Install via **Window → Package Manager**:
 
-### Inventory/
-| Script | Purpose |
-|--------|---------|
-| `SurvivalInventory.cs` | Network-synced item slots, add/use/remove |
-| `ItemData.cs` | ScriptableObject — item stats and on-use effects |
-| `CraftingSystem.cs` | Recipe crafting with time and class speed bonus |
+| Package | ID |
+|---|---|
+| Netcode for GameObjects | com.unity.netcode.gameobjects |
+| Unity Gaming Services | com.unity.services.core |
+| Cinemachine | com.unity.cinemachine |
+| TextMeshPro | com.unity.textmeshpro |
+| AI Navigation (NavMesh) | com.unity.ai.navigation |
 
-### AI/
-| Script | Purpose |
-|--------|---------|
-| `CreatureAI.cs` | Full state machine: Idle, Wander, Detect, Chase, Attack, Flee, Taming, Tamed |
-| `LootTable.cs` | ScriptableObject — creature drop table with chances |
-| `CompanionAbility.cs` | ScriptableObject — tamed creature special ability |
-| `CreatureCompanionManager.cs` | Tracks all tamed companions, crew-wide commands |
-| `ResourceHighlight.cs` | Highlights resource nodes (used by Skitterling ability) |
+**Render Pipeline**: Use **Universal Render Pipeline (URP)**.
 
-### Ship/
-| Script | Purpose |
-|--------|---------|
-| `ShipManager.cs` | 5-stage rebuild, network-synced progress, story event triggers |
-| `StoryEventManager.cs` | Triggers narrative events by ID, drives Act 1–4 progression |
+---
 
-### Network/
-| Script | Purpose |
-|--------|---------|
-| `NetworkGameManager.cs` | Lobby, player spawn, class selection, ending vote system |
-| `ARIACompanion.cs` | AI ship companion — contextual hints, disconnected player proxy |
+## Folder Structure
 
-### UI/
-| Script | Purpose |
-|--------|---------|
-| `UIManager.cs` | Central HUD, ARIA messages, narrative text, death/ending screens |
-| `TamingUI.cs` | Wrapper so CreatureAI can reach UIManager taming methods |
-| `AmbientAudioManager.cs` | Crossfades ambient audio between biomes |
+```
+Assets/
+├── Scripts/
+│   ├── Player/
+│   │   ├── PlayerController.cs
+│   │   ├── ScientistClass.cs
+│   │   └── ClassSelector.cs
+│   ├── AI/
+│   │   ├── CreatureAI.cs
+│   │   ├── LootTable.cs       (+ LootPickup, CompanionAbility, ResourceHighlight)
+│   │   ├── ARIACompanion.cs
+│   │   └── CompanionManager.cs
+│   ├── Building/
+│   │   └── BuildingSystem.cs  (+ PlacedStructure)
+│   ├── Crafting/
+│   │   └── CraftingSystem.cs
+│   ├── Items/
+│   │   ├── ItemData.cs
+│   │   └── SurvivalInventory.cs (+ ItemDatabase)
+│   ├── Multiplayer/
+│   │   └── NetworkGameManager.cs
+│   ├── Story/
+│   │   ├── ShipManager.cs
+│   │   └── StoryEventManager.cs
+│   ├── UI/
+│   │   ├── UIManager.cs
+│   │   └── TamingUI.cs
+│   ├── Vehicles/
+│   │   └── VehicleController.cs
+│   └── World/
+│       ├── BiomeZone.cs
+│       ├── WeatherSystem.cs
+│       └── AmbientAudioManager.cs
+```
 
 ---
 
 ## Scene Setup Checklist
 
-1. **Create a NetworkManager** GameObject → add `NetworkManager` component → assign `PlayerController` prefab
-2. **Add `NetworkGameManager`** to a persistent GameObject
-3. **Add `ShipManager`** to the ship wreck prop — assign 5 stage visual children
-4. **Add `StoryEventManager`** — wire up Unity Events for each story beat
-5. **Add `UIManager`** to a DontDestroyOnLoad Canvas
-6. **Add `ARIACompanion`** to a persistent GameObject
-7. **Add `ItemDatabase`** to a persistent GameObject — assign all ItemData assets
-8. **Add `BiomeZone`** trigger colliders around each biome region
-9. **Tag players** with Layer "Player", creatures with Layer "Creature", resources with Layer "Resource"
-10. **Bake NavMesh** for each scene (AI Navigation window)
+### 1. NetworkManager GameObject
+- Add `NetworkManager` component
+- Assign `PlayerController` prefab to **Player Prefab** field
+- Set transport to **UnityTransport**
+
+### 2. Persistent GameObjects (DontDestroyOnLoad)
+- `NetworkGameManager` — assign spawn points + player prefab
+- `ItemDatabase` — assign all ItemData ScriptableObjects
+- `UIManager` — Canvas with all HUD references wired
+- `ARIACompanion` — assign AudioSource and hint clips
+- `CreatureCompanionManager`
+- `WeatherSystem`
+- `AmbientAudioManager`
+- `TamingUI`
+
+### 3. Player Prefab
+Components: `PlayerController`, `ClassSelector`, `SurvivalInventory`, `CraftingSystem`, `BuildingSystem`, `NetworkObject`
+- Assign `allClasses` array on `ClassSelector` (create 4 ScientistClass SOs)
+- Assign `virtualCamera` (Cinemachine) and `cameraFollowTarget`
+- Set `respawnPoint`
+
+### 4. Creature Prefabs
+Components: `NavMeshAgent`, `CreatureAI`, `Animator`, `NetworkObject`
+- Set `creatureType`, `isTameable`, `trustRequired`, `preferredFoodIds`
+- Assign a `LootTable` ScriptableObject
+- Animator parameters: `Speed` (float), `Attack` (trigger), `Die` (trigger), `Tamed` (trigger)
+
+### 5. Biome Zones
+- Add `BiomeZone` to trigger colliders around each region
+- Configure hazard flags and audio clips per biome
+
+### 6. Ship Wreck
+- Add `ShipManager` to the wreck prop
+- Assign 5 stage visual child GameObjects
+- Assign `StoryEventManager`
+- Wire Unity Events for each story beat on `StoryEventManager`
+
+### 7. NavMesh
+- Bake NavMesh for each scene (Window → AI → Navigation)
 
 ---
 
-## ScriptableObject Assets to Create
+## ScriptableObjects to Create
 
 In `Assets/_Game/ScriptableObjects/`:
-- **4x ScientistClass** — one per class type
-- **Items/** — one ItemData per item (debris, food, ore, glands, etc.)
-- **LootTables/** — one per creature type
-- **CompanionAbilities/** — Glider-Fin, Skitterling, etc.
-- **Recipes/** — add to CraftingSystem in Inspector
+
+| Type | Count | Notes |
+|---|---|---|
+| `ScientistClass` | 4 | Pilot, Biologist, Engineer, Combat |
+| `ItemData` | 20+ | Tools, weapons, food, resources, utility |
+| `CraftingRecipe` | 15+ | All craftable items |
+| `LootTable` | 1 per creature type | |
+| `CompanionAbility` | 4+ | GliderFin, ResourceHighlight, etc. |
 
 ---
 
@@ -91,7 +123,7 @@ In `Assets/_Game/ScriptableObjects/`:
 // Host a game
 NetworkGameManager.Instance.StartHost();
 
-// Join as client (with Unity Relay join code)
+// Join as client (relay join code optional)
 NetworkGameManager.Instance.StartClient("JOIN-CODE");
 
 // Single player
@@ -100,13 +132,36 @@ NetworkGameManager.Instance.StartSinglePlayer();
 
 ---
 
-## Creature Setup (CreatureAI)
+## Creature Setup
 
 1. Add `NavMeshAgent` + `CreatureAI` to creature prefab
-2. Set `creatureType` (Hostile / Neutral / Tameable / Companion / Boss)
-3. For tameable creatures: check `isTameable`, set `trustRequired`, add `preferredFoodIds`
-4. Assign a `LootTable` ScriptableObject
-5. Add `Animator` with parameters: `Speed` (float), `Attack` (trigger), `Die` (trigger)
-6. Add creature to the NavMesh-baked scene
+2. Set `creatureType` (Hostile / Neutral / Tameable / Boss)
+3. For tameable: check `isTameable`, set `trustRequired`, add `preferredFoodIds`
+4. Assign `LootTable`
+5. Add `Animator` with `Speed`, `Attack`, `Die`, `Tamed` parameters
 
-Good luck building STRANDED! 🚀
+---
+
+## Ending Choices
+
+Vote is triggered after ship is fully repaired (Stage 4):
+
+| Vote | Ending |
+|---|---|
+| 0 | **Escape** — flee the planet |
+| 1 | **Colonize** — claim the world |
+| 2 | **Ally** — join the alien civilization |
+
+---
+
+## Biomes
+
+| Biome | Hazard |
+|---|---|
+| Glow Jungle | Dangerous spores, flying predators |
+| Crystal Desert | Sand worms, extreme heat |
+| Frozen Moonlands | Blizzards, frost damage |
+| Acid Swamps | Toxic water, acid damage |
+| The Core | Radiation, final boss |
+
+Good luck building STARFALL: LOST WORLD! 🚀

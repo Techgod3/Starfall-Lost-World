@@ -1,36 +1,92 @@
+using System.Collections;
 using UnityEngine;
 
-[CreateAssetMenu(fileName = "New Loot Table", menuName = "STRANDED/Loot Table")]
-public class LootTable : ScriptableObject
+namespace Starfall.World
 {
-    [System.Serializable]
-    public class LootEntry
+    public class AmbientAudioManager : MonoBehaviour
     {
-        public ItemData item;
-        [Range(0f, 1f)] public float dropChance = 0.5f;
-        public int minQuantity = 1;
-        public int maxQuantity = 3;
-    }
+        public static AmbientAudioManager Instance { get; private set; }
 
-    public LootEntry[] entries;
+        [Header("Audio Sources")]
+        public AudioSource musicSource;
+        public AudioSource ambienceSource;
 
-    public void SpawnLoot(Vector3 position)
-    {
-        foreach (var entry in entries)
+        [Header("Settings")]
+        public float crossfadeDuration = 3f;
+
+        private BiomeZone _currentBiome;
+
+        void Awake()
         {
-            if (Random.value <= entry.dropChance)
+            if (Instance != null) { Destroy(gameObject); return; }
+            Instance = this;
+            DontDestroyOnLoad(gameObject);
+        }
+
+        public void CrossfadeToBiome(BiomeZone zone)
+        {
+            if (_currentBiome == zone) return;
+            _currentBiome = zone;
+
+            if (zone.biomeMusic != null)
+                StartCoroutine(CrossfadeMusic(zone.biomeMusic));
+
+            if (zone.biomeAmbience != null)
+                StartCoroutine(CrossfadeAmbience(zone.biomeAmbience));
+        }
+
+        IEnumerator CrossfadeMusic(AudioClip newClip)
+        {
+            float startVol = musicSource.volume;
+
+            // Fade out
+            float t = 0f;
+            while (t < crossfadeDuration * 0.5f)
             {
-                int qty = Random.Range(entry.minQuantity, entry.maxQuantity + 1);
-                for (int i = 0; i < qty; i++)
-                {
-                    if (entry.item.worldPrefab != null)
-                    {
-                        Vector3 offset = Random.insideUnitSphere * 1.5f;
-                        offset.y = 0.5f;
-                        Instantiate(entry.item.worldPrefab, position + offset, Random.rotation);
-                    }
-                }
+                musicSource.volume = Mathf.Lerp(startVol, 0f, t / (crossfadeDuration * 0.5f));
+                t += Time.deltaTime;
+                yield return null;
             }
+
+            musicSource.clip = newClip;
+            musicSource.Play();
+
+            // Fade in
+            t = 0f;
+            while (t < crossfadeDuration * 0.5f)
+            {
+                musicSource.volume = Mathf.Lerp(0f, startVol, t / (crossfadeDuration * 0.5f));
+                t += Time.deltaTime;
+                yield return null;
+            }
+
+            musicSource.volume = startVol;
+        }
+
+        IEnumerator CrossfadeAmbience(AudioClip newClip)
+        {
+            float startVol = ambienceSource.volume;
+
+            float t = 0f;
+            while (t < crossfadeDuration)
+            {
+                ambienceSource.volume = Mathf.Lerp(startVol, 0f, t / crossfadeDuration);
+                t += Time.deltaTime;
+                yield return null;
+            }
+
+            ambienceSource.clip = newClip;
+            ambienceSource.Play();
+
+            t = 0f;
+            while (t < crossfadeDuration)
+            {
+                ambienceSource.volume = Mathf.Lerp(0f, startVol, t / crossfadeDuration);
+                t += Time.deltaTime;
+                yield return null;
+            }
+
+            ambienceSource.volume = startVol;
         }
     }
 }

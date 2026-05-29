@@ -1,219 +1,352 @@
 using UnityEngine;
+using UnityEngine.AI;
 using Unity.Netcode;
-using System.Collections.Generic;
 
-public class ShipManager : NetworkBehaviour
+namespace Starfall.AI
 {
-    public static ShipManager Instance { get; private set; }
+    public enum CreatureType { Hostile, Neutral, Tameable, Companion, Boss }
 
-    // ── Stage definitions ──────────────────────────────────────────────────
-    [System.Serializable]
-    public class ShipStage
+    public enum CreatureState
     {
-        public string stageName;
-        [TextArea] public string description;
-        public List<CraftingRequirement> requirements;
-        public GameObject stageVisualPrefab; // ship model that swaps in
-        public string storyEventId;          // triggers narrative event on complete
+        Idle, Wander, Detect, Chase, Attack, Flee, Taming, Tamed, Dead
     }
 
-    [System.Serializable]
-    public class CraftingRequirement
+    [RequireComponent(typeof(NavMeshAgent))]
+    public class CreatureAI : NetworkBehaviour
     {
-        public ItemData item;
-        public int quantity;
-    }
+        [Header("Identity")]
+        public string creatureName = "Alien Creature";
+        public CreatureType creatureType;
 
-    // ── Inspector ──────────────────────────────────────────────────────────
-    [Header("Stages")]
-    public List<ShipStage> stages; // Set up 5 stages in Inspector
+        [Header("Stats")]
+        public float maxHealth = 100f;
+        public float moveSpeed = 3.5f;
+        public float chaseSpeed = 6f;
+        public float attackDamage = 15f;
+        public float attackRate = 1.5f;
+        public float attackRange = 2f;
+        public float detectionRange = 12f;
+        public float fleeHealthThreshold = 0.25f;  // flee below 25% HP
 
-    [Header("Scene References")]
-    public Transform respawnPoint;
-    public Transform shipRoot;
-    public ParticleSystem launchVFX;
-    public AudioSource shipAudio;
-    public AudioClip launchClip;
+        [Header("Taming")]
+        public bool isTameable = false;
+        public float trustRequired = 100f;
+        public string[] preferredFoodIds;
+        public float trustGainPerFeed = 25f;
 
-    // ── Network state ──────────────────────────────────────────────────────
-    // Current stage index (0 = crashed, 5 = launch-ready)
-    public NetworkVariable<int> CurrentStage = new(0,
-        NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
+        [Header("Loot")]
+        public LootTable lootTable;
 
-    // Per-stage repair progress 0–100
-    public NetworkVariable<float> RepairProgress = new(0f,
-        NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
+        [Header("Companion Ability")]
+        public CompanionAbility companionAbility;
 
-    // ── Runtime ────────────────────────────────────────────────────────────
-    bool _isRepairing;
-    PlayerController _repairingPlayer;
-    float _repairRate = 5f; // base % per second
+        // Networked state
+        public NetworkVariable<float> Health = new(100f, NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
+        public NetworkVariable<CreatureState> State = new(CreatureState.Idle, NetworkVariableReadPermission.Everyone, NetworkVariableWritePermission.Server);
 
-    public Transform RespawnPoint => respawnPoint;
+        // Private
+        NavMeshAgent _agent;
+        Animator _animator;
+        Transform _target;
+        float _attackCooldown;
+        float _stateTimer;
+        float _trust = 0f;
+        ulong _ownerPlayerId = ulong.MaxValue;
 
-    // ── Init ───────────────────────────────────────────────────────────────
-    void Awake()
-    {
-        if (Instance != null) { Destroy(gameObject); return; }
-        Instance = this;
-    }
+        static readonly int AnimSpeed   = Animator.StringToHash("Speed");
+        static readonly int AnimAttack  = Animator.StringToHash("Attack");
+        static readonly int AnimDie     = Animator.StringToHash("Die");
+        static readonly int AnimTamed   = Animator.StringToHash("Tamed");
 
-    public override void OnNetworkSpawn()
-    {
-        CurrentStage.OnValueChanged += OnStageChanged;
-        UpdateShipVisual(CurrentStage.Value);
-    }
-
-    // ── Repair Interaction ─────────────────────────────────────────────────
-    // Called when a player interacts with the ship
-    [ServerRpc(RequireOwnership = false)]
-    public void StartRepairServerRpc(ulong playerId)
-    {
-        if (CurrentStage.Value >= stages.Count) return; // already done
-
-        var player = GetPlayerById(playerId);
-        if (player == null) return;
-
-        // Check ingredients
-        var stage = stages[CurrentStage.Value];
-        var inv = player.GetComponent<SurvivalInventory>();
-        if (inv == null) return;
-
-        foreach (var req in stage.requirements)
+        void Awake()
         {
-            if (!inv.HasItem(req.item.itemId, req.quantity))
+            _agent     = GetComponent<NavMeshAgent>();
+            _animator  = GetComponent<Animator>();
+            Health.Value = maxHealth;
+        }
+
+        void Update()
+        {
+            if (!IsServer) return;
+            if (State.Value == CreatureState.Dead) return;
+
+            _attackCooldown -= Time.deltaTime;
+            _stateTimer     -= Time.deltaTime;
+
+            switch (State.Value)
             {
-                NotifyMissingMaterialsClientRpc(playerId);
+                case CreatureState.Idle:    DoIdle();    break;
+                case CreatureState.Wander:  DoWander();  break;
+                case CreatureState.Detect:  DoDetect();  break;
+                case CreatureState.Chase:   DoChase();   break;
+                case CreatureState.Attack:  DoAttack();  break;
+                case CreatureState.Flee:    DoFlee();    break;
+                case CreatureState.Taming:  DoTaming();  break;
+                case CreatureState.Tamed:   DoTamed();   break;
+            }
+
+            UpdateAnimator();
+        }
+
+        // ─── States ───────────────────────────────────────────────
+        void DoIdle()
+        {
+            if (_stateTimer <= 0f)
+            {
+                SetState(CreatureState.Wander);
+                _stateTimer = Random.Range(3f, 8f);
+            }
+            ScanForPlayers();
+        }
+
+        void DoWander()
+        {
+            if (!_agent.hasPath || _agent.remainingDistance < 1f)
+            {
+                Vector3 dest = transform.position + Random.insideUnitSphere * 10f;
+                dest.y = transform.position.y;
+                if (NavMesh.SamplePosition(dest, out var hit, 5f, NavMesh.AllAreas))
+                    _agent.SetDestination(hit.position);
+
+                if (_stateTimer <= 0f)
+                {
+                    SetState(CreatureState.Idle);
+                    _stateTimer = Random.Range(2f, 5f);
+                }
+            }
+            ScanForPlayers();
+        }
+
+        void DoDetect()
+        {
+            // Short pause before chase (creature "notices" player)
+            if (_stateTimer <= 0f)
+                SetState(creatureType == CreatureType.Hostile || creatureType == CreatureType.Boss
+                    ? CreatureState.Chase : CreatureState.Flee);
+        }
+
+        void DoChase()
+        {
+            if (_target == null) { SetState(CreatureState.Wander); return; }
+
+            _agent.speed = chaseSpeed;
+            _agent.SetDestination(_target.position);
+
+            float dist = Vector3.Distance(transform.position, _target.position);
+
+            if (dist > detectionRange * 1.5f)
+            {
+                _target = null;
+                SetState(CreatureState.Wander);
                 return;
+            }
+
+            if (dist <= attackRange) SetState(CreatureState.Attack);
+
+            // Check flee condition
+            if (Health.Value / maxHealth <= fleeHealthThreshold)
+                SetState(CreatureState.Flee);
+        }
+
+        void DoAttack()
+        {
+            if (_target == null) { SetState(CreatureState.Chase); return; }
+
+            _agent.SetDestination(transform.position);  // stop moving
+
+            float dist = Vector3.Distance(transform.position, _target.position);
+            if (dist > attackRange + 0.5f) { SetState(CreatureState.Chase); return; }
+
+            if (_attackCooldown <= 0f)
+            {
+                _attackCooldown = 1f / attackRate;
+                TriggerAttackClientRpc();
+
+                var pc = _target.GetComponent<Player.PlayerController>();
+                if (pc != null) pc.TakeDamage(attackDamage);
             }
         }
 
-        // Consume materials
-        foreach (var req in stage.requirements)
-            inv.RemoveItemServerRpc(req.item.itemId, req.quantity);
-
-        _repairingPlayer = player;
-        _isRepairing = true;
-
-        // Pilot class repairs faster
-        _repairRate = 5f;
-        if (player.scientistClass != null &&
-            player.scientistClass.classType == ScientistClass.ClassType.Pilot)
-            _repairRate *= player.scientistClass.GetRepairBonus();
-
-        StartRepairClientRpc();
-    }
-
-    [ServerRpc(RequireOwnership = false)]
-    public void StopRepairServerRpc()
-    {
-        _isRepairing = false;
-        _repairingPlayer = null;
-        StopRepairClientRpc();
-    }
-
-    void Update()
-    {
-        if (!IsServer || !_isRepairing) return;
-
-        RepairProgress.Value = Mathf.Min(100f, RepairProgress.Value + _repairRate * Time.deltaTime);
-
-        if (RepairProgress.Value >= 100f)
+        void DoFlee()
         {
-            RepairProgress.Value = 0f;
-            AdvanceStage();
+            if (_target == null) { SetState(CreatureState.Wander); return; }
+
+            Vector3 fleeDir = (transform.position - _target.position).normalized;
+            Vector3 fleePos = transform.position + fleeDir * 20f;
+
+            if (NavMesh.SamplePosition(fleePos, out var hit, 10f, NavMesh.AllAreas))
+                _agent.SetDestination(hit.position);
+
+            if (Vector3.Distance(transform.position, _target.position) > detectionRange * 2f)
+            {
+                _target = null;
+                SetState(CreatureState.Wander);
+            }
         }
-    }
 
-    // ── Stage Progression ──────────────────────────────────────────────────
-    void AdvanceStage()
-    {
-        if (!IsServer) return;
-
-        int next = CurrentStage.Value + 1;
-        CurrentStage.Value = next;
-
-        string eventId = stages[CurrentStage.Value - 1].storyEventId;
-        if (!string.IsNullOrEmpty(eventId))
-            StoryEventManager.Instance?.TriggerEvent(eventId);
-
-        _isRepairing = false;
-
-        if (next >= stages.Count)
-            InitiateLaunchSequence();
-
-        StageCompleteClientRpc(next);
-    }
-
-    void OnStageChanged(int prev, int next)
-    {
-        UpdateShipVisual(next);
-        UIManager.Instance?.UpdateShipProgress(next, stages.Count);
-    }
-
-    void UpdateShipVisual(int stageIndex)
-    {
-        if (shipRoot == null) return;
-        // Swap child models to reflect repair state
-        for (int i = 0; i < shipRoot.childCount; i++)
-            shipRoot.GetChild(i).gameObject.SetActive(i == stageIndex);
-    }
-
-    // ── Launch ─────────────────────────────────────────────────────────────
-    void InitiateLaunchSequence()
-    {
-        LaunchSequenceClientRpc();
-        Invoke(nameof(PerformLaunch), 8f);
-    }
-
-    void PerformLaunch()
-    {
-        launchVFX?.Play();
-        if (shipAudio && launchClip) shipAudio.PlayOneShot(launchClip);
-        StoryEventManager.Instance?.TriggerEvent("ship_launched");
-    }
-
-    // ── Client RPCs ────────────────────────────────────────────────────────
-    [ClientRpc]
-    void StartRepairClientRpc()
-        => UIManager.Instance?.ShowRepairProgress(true);
-
-    [ClientRpc]
-    void StopRepairClientRpc()
-        => UIManager.Instance?.ShowRepairProgress(false);
-
-    [ClientRpc]
-    void StageCompleteClientRpc(int stage)
-    {
-        UIManager.Instance?.ShowStageCompleteNotification(stage, stages.Count);
-        Debug.Log($"[STRANDED] Ship stage {stage}/{stages.Count} complete!");
-    }
-
-    [ClientRpc]
-    void NotifyMissingMaterialsClientRpc(ulong playerId)
-    {
-        if (NetworkManager.Singleton.LocalClientId == playerId)
-            UIManager.Instance?.ShowMissingMaterialsPrompt();
-    }
-
-    [ClientRpc]
-    void LaunchSequenceClientRpc()
-        => UIManager.Instance?.PlayLaunchCinematic();
-
-    // ── Helper ─────────────────────────────────────────────────────────────
-    PlayerController GetPlayerById(ulong id)
-    {
-        foreach (var client in NetworkManager.Singleton.ConnectedClientsList)
+        void DoTaming()
         {
-            if (client.ClientId == id)
-                return client.PlayerObject?.GetComponent<PlayerController>();
+            _agent.SetDestination(transform.position);  // stay still while trusting
         }
-        return null;
-    }
 
-    public float GetOverallProgress()
-    {
-        if (stages.Count == 0) return 0f;
-        return (CurrentStage.Value + RepairProgress.Value / 100f) / stages.Count;
+        void DoTamed()
+        {
+            if (_ownerPlayerId == ulong.MaxValue) return;
+
+            // Follow owner
+            var owner = GetNetworkObject(_ownerPlayerId);
+            if (owner == null) return;
+
+            float dist = Vector3.Distance(transform.position, owner.transform.position);
+            _agent.speed = moveSpeed;
+
+            if (dist > 5f)
+                _agent.SetDestination(owner.transform.position);
+            else
+                _agent.SetDestination(transform.position);
+        }
+
+        // ─── Scanning ─────────────────────────────────────────────
+        void ScanForPlayers()
+        {
+            if (creatureType == CreatureType.Companion) return;
+
+            var cols = Physics.OverlapSphere(transform.position, detectionRange, LayerMask.GetMask("Player"));
+            if (cols.Length == 0) return;
+
+            _target = cols[0].transform;
+
+            if (creatureType == CreatureType.Neutral)
+                return;  // Neutral doesn't chase unless attacked
+
+            if (creatureType == CreatureType.Tameable && isTameable)
+                return;  // Tameable doesn't auto-aggro
+
+            SetState(CreatureState.Detect);
+            _stateTimer = 0.8f;
+        }
+
+        // ─── Taming ───────────────────────────────────────────────
+        [ServerRpc(RequireOwnership = false)]
+        public void FeedCreatureServerRpc(string foodItemId, ulong feedingPlayerId)
+        {
+            if (!isTameable) return;
+            if (State.Value == CreatureState.Dead) return;
+
+            bool preferred = System.Array.Exists(preferredFoodIds, id => id == foodItemId);
+            float gain = trustGainPerFeed * (preferred ? 2f : 0.5f);
+
+            // Apply biologist bonus
+            var netObj = GetNetworkObject(feedingPlayerId);
+            if (netObj != null)
+            {
+                var cls = netObj.GetComponent<Player.ClassSelector>()?.SelectedClass;
+                if (cls != null) gain *= cls.tamingTrustBonus;
+            }
+
+            _trust += gain;
+            SetState(CreatureState.Taming);
+
+            NotifyTrustClientRpc(_trust / trustRequired);
+
+            if (_trust >= trustRequired) TameCreature(feedingPlayerId);
+        }
+
+        void TameCreature(ulong ownerId)
+        {
+            _ownerPlayerId = ownerId;
+            SetState(CreatureState.Tamed);
+            TamedClientRpc();
+        }
+
+        [ClientRpc]
+        void TamedClientRpc()
+        {
+            _animator?.SetTrigger(AnimTamed);
+            UI.UIManager.Instance?.ShowNotification($"{creatureName} has been tamed!");
+        }
+
+        [ClientRpc]
+        void NotifyTrustClientRpc(float percent)
+        {
+            UI.TamingUI.Instance?.UpdateTrustBar(percent);
+        }
+
+        // ─── Damage / Death ───────────────────────────────────────
+        public void TakeDamage(float amount, ulong attackerId = ulong.MaxValue)
+        {
+            if (!IsServer || State.Value == CreatureState.Dead) return;
+
+            Health.Value = Mathf.Max(0f, Health.Value - amount);
+
+            // Neutral becomes hostile when attacked
+            if (creatureType == CreatureType.Neutral && _target == null)
+            {
+                var netObj = GetNetworkObject(attackerId);
+                if (netObj != null) _target = netObj.transform;
+                SetState(CreatureState.Chase);
+            }
+
+            if (Health.Value <= 0f) Die();
+        }
+
+        void Die()
+        {
+            SetState(CreatureState.Dead);
+            _agent.isStopped = true;
+            DieClientRpc();
+            lootTable?.SpawnLoot(transform.position);
+
+            // Despawn after delay
+            StartCoroutine(DespawnRoutine());
+        }
+
+        System.Collections.IEnumerator DespawnRoutine()
+        {
+            yield return new WaitForSeconds(8f);
+            GetComponent<NetworkObject>().Despawn();
+        }
+
+        [ClientRpc]
+        void DieClientRpc() => _animator?.SetTrigger(AnimDie);
+
+        [ClientRpc]
+        void TriggerAttackClientRpc() => _animator?.SetTrigger(AnimAttack);
+
+        // ─── Animator ─────────────────────────────────────────────
+        void UpdateAnimator()
+        {
+            if (_animator == null) return;
+            _animator.SetFloat(AnimSpeed, _agent.velocity.magnitude);
+        }
+
+        void SetState(CreatureState s) => State.Value = s;
+
+        // ─── Companion Command ────────────────────────────────────
+        [ServerRpc(RequireOwnership = false)]
+        public void CommandAttackTargetServerRpc(NetworkObjectReference targetRef)
+        {
+            if (State.Value != CreatureState.Tamed) return;
+            if (targetRef.TryGet(out var obj))
+            {
+                _target = obj.transform;
+                SetState(CreatureState.Chase);
+            }
+        }
+
+        [ServerRpc(RequireOwnership = false)]
+        public void CommandFollowServerRpc() => SetState(CreatureState.Tamed);
+
+        [ServerRpc(RequireOwnership = false)]
+        public void CommandStayServerRpc() => _agent.SetDestination(transform.position);
+
+        // ─── Gizmos ───────────────────────────────────────────────
+        void OnDrawGizmosSelected()
+        {
+            Gizmos.color = Color.red;
+            Gizmos.DrawWireSphere(transform.position, detectionRange);
+            Gizmos.color = Color.yellow;
+            Gizmos.DrawWireSphere(transform.position, attackRange);
+        }
     }
 }
